@@ -4,12 +4,12 @@ use crate::history::Session;
 
 pub const PRESETS: [u8; 4] = [10, 15, 20, 25];
 
-#[derive(Clone, Copy)]
 enum Phase {
     Ready,
     Running {
         start: OffsetDateTime,
         deadline: u64,
+        topic: Option<String>,
     },
     Complete,
 }
@@ -48,11 +48,20 @@ impl Clock {
         }
     }
 
-    pub fn start(&mut self, start: OffsetDateTime, now_ms: u64) {
+    pub fn topic(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Running { topic, .. } => topic.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn start(&mut self, start: OffsetDateTime, now_ms: u64, topic: &str) {
         if !self.running() {
+            let topic = topic.trim();
             self.phase = Phase::Running {
                 start,
                 deadline: now_ms + u64::from(self.minutes) * 60_000,
+                topic: (!topic.is_empty()).then(|| topic.to_owned()),
             };
         }
     }
@@ -70,12 +79,19 @@ impl Clock {
     }
 
     pub fn finish_if_due(&mut self, now_ms: u64) -> Option<Session> {
-        let Phase::Running { start, deadline } = self.phase else {
+        let Phase::Running {
+            start,
+            deadline,
+            topic,
+        } = &mut self.phase
+        else {
             return None;
         };
-        if now_ms < deadline {
+        if now_ms < *deadline {
             return None;
         }
+        let start = *start;
+        let topic = topic.take();
         self.phase = Phase::Complete;
         // A delayed window message (for example after sleep) must not move the finish date.
         let end = start + Duration::minutes(self.minutes.into());
@@ -84,6 +100,7 @@ impl Clock {
             start,
             end: end.to_offset(offset),
             minutes: self.minutes,
+            topic,
         })
     }
 }
@@ -98,13 +115,15 @@ mod tests {
         let start = OffsetDateTime::UNIX_EPOCH;
         for minutes in PRESETS {
             clock.select(minutes);
-            clock.start(start, 700);
+            clock.start(start, 700, "  Review notes  ");
             clock.select(10);
             let deadline = 700 + u64::from(minutes) * 60_000;
             assert_eq!(clock.remaining_ms(deadline - 1), 1);
             assert!(clock.finish_if_due(deadline - 1).is_none());
             let session = clock.finish_if_due(deadline + 90_000).unwrap();
             assert_eq!(session.end - start, Duration::minutes(minutes.into()));
+            assert_eq!(session.topic.as_deref(), Some("Review notes"));
+            assert_eq!(clock.topic(), None);
             assert!(clock.finish_if_due(deadline + 91_000).is_none());
         }
     }
@@ -113,11 +132,13 @@ mod tests {
     fn cancellation_does_not_count_or_expire_a_restarted_timer() {
         let mut clock = Clock::default();
         clock.select(10);
-        clock.start(OffsetDateTime::UNIX_EPOCH, 0);
+        clock.start(OffsetDateTime::UNIX_EPOCH, 0, "Draft");
+        assert_eq!(clock.topic(), Some("Draft"));
         clock.cancel();
+        assert_eq!(clock.topic(), None);
         assert!(clock.finish_if_due(600_000).is_none());
-        clock.start(OffsetDateTime::UNIX_EPOCH, 700_000);
+        clock.start(OffsetDateTime::UNIX_EPOCH, 700_000, "  \t ");
         assert!(clock.finish_if_due(700_001).is_none());
-        assert!(clock.finish_if_due(1_300_000).is_some());
+        assert_eq!(clock.finish_if_due(1_300_000).unwrap().topic, None);
     }
 }

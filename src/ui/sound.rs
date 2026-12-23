@@ -1,4 +1,4 @@
-use super::{tr, wide};
+use super::{Apartment, tr, wide};
 use std::{
     fs, io,
     path::Path,
@@ -10,10 +10,13 @@ use std::{
     thread,
 };
 use windows::{
-    Media::SpeechSynthesis::{SpeechSynthesizer, VoiceGender, VoiceInformation},
+    Foundation::Collections::IVectorView,
+    Media::SpeechSynthesis::{
+        IInstalledVoicesStatic, SpeechSynthesizer, VoiceGender, VoiceInformation,
+    },
     Storage::Streams::DataReader,
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    core::{HSTRING, Result},
+    Win32::System::WinRT::RO_INIT_MULTITHREADED,
+    core::{HSTRING, Interface, Result, Type, factory},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
@@ -24,6 +27,16 @@ use windows_sys::Win32::{
 pub const REMINDER: &str = "Notification.Reminder";
 pub const PREFERENCE: &str = "completion-sound.txt";
 pub const FAILED: u32 = WM_APP + 3;
+
+fn installed_voices() -> Result<IVectorView<VoiceInformation>> {
+    // windows-rs 0.58 caches AllVoices' factory past the last apartment's shutdown.
+    let factory = factory::<SpeechSynthesizer, IInstalledVoicesStatic>()?;
+    let mut voices = null_mut();
+    unsafe {
+        (factory.vtable().AllVoices)(factory.as_raw(), &mut voices).ok()?;
+        IVectorView::from_abi(voices)
+    }
+}
 
 #[derive(Clone)]
 pub struct Sound {
@@ -80,7 +93,9 @@ impl Sound {
                 phrase: None,
             });
         }
-        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+        if let Ok(_apartment) = Apartment::ui()
+            && let Ok(voices) = installed_voices()
+        {
             choices.extend(voices.into_iter().filter_map(Self::voice));
         }
         choices
@@ -141,8 +156,9 @@ impl Sound {
     }
 }
 
-fn synthesize(id: &str, phrase: &str) -> Result<Vec<u8>> {
-    let voice = SpeechSynthesizer::AllVoices()?
+fn speech_wave(id: &str, phrase: &str) -> Result<Vec<u8>> {
+    let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+    let voice = installed_voices()?
         .into_iter()
         .find(|v| v.Id().is_ok_and(|value| value == id))
         .ok_or_else(windows::core::Error::empty)?;
@@ -159,13 +175,6 @@ fn synthesize(id: &str, phrase: &str) -> Result<Vec<u8>> {
     let mut bytes = vec![0; size as usize];
     reader.ReadBytes(&mut bytes)?;
     Ok(bytes)
-}
-
-fn speech_wave(id: &str, phrase: &str) -> Result<Vec<u8>> {
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-    let result = synthesize(id, phrase);
-    unsafe { RoUninitialize() };
-    result
 }
 
 #[derive(Default)]
@@ -225,6 +234,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sound_choices_can_reopen_after_the_ui_thread_exits() {
+        let choices = || {
+            thread::spawn(|| {
+                Sound::choices()
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+            .join()
+            .unwrap()
+        };
+        let first = choices();
+        assert_eq!(choices(), first);
+    }
+
+    #[test]
     fn unavailable_voice_reverts_to_chime_without_changing_history() {
         let directory = std::env::temp_dir().join(format!("focus-sound-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
@@ -240,9 +265,7 @@ mod tests {
     #[test]
     #[ignore = "Requires installed Windows voices; synthesizes in memory without playing audio"]
     fn installed_voices_generate_audio() -> Result<()> {
-        use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
-
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _apartment = Apartment::ui()?;
         let directory = std::env::temp_dir().join(format!("focus-voices-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let path = directory.join("sessions.csv");
@@ -263,7 +286,6 @@ mod tests {
                 voices += 1;
             }
         }
-        unsafe { RoUninitialize() };
         if voices > 0 {
             fs::remove_file(directory.join(PREFERENCE)).unwrap();
         }
@@ -282,16 +304,13 @@ mod tests {
     #[test]
     #[ignore = "Plays one installed voice without sending a notification"]
     fn audible_voice_preview() -> Result<()> {
-        use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
-
         // Keep the UI apartment alive while the worker uses the cached speech factory.
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _apartment = Apartment::ui()?;
         let voice = Sound::choices()
             .into_iter()
             .find(|s| s.phrase.is_some())
             .unwrap();
         preview(voice);
-        unsafe { RoUninitialize() };
         Ok(())
     }
 

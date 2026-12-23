@@ -1,4 +1,5 @@
 mod activity;
+mod usage;
 
 use super::*;
 use time::Duration;
@@ -25,6 +26,16 @@ const fn rgb(hex: u32) -> u32 {
 }
 
 impl Colors {
+    pub(super) fn control_brush(self, dc: HDC, edit: bool) -> HBRUSH {
+        let background = if edit { self.surface } else { self.bg };
+        unsafe {
+            SetTextColor(dc, if edit { self.text } else { self.muted });
+            SetBkColor(dc, background);
+            SetDCBrushColor(dc, background);
+            GetStockObject(DC_BRUSH)
+        }
+    }
+
     pub fn system(hwnd: HWND) -> Self {
         unsafe {
             let mut light = 1u32;
@@ -101,6 +112,35 @@ const CAPTION: Font = (13, FW_NORMAL);
 const TITLE: Font = (22, FW_SEMIBOLD);
 const TIMER_FACE: Font = (92, FW_SEMIBOLD);
 
+fn create_font(dpi: i32, (size, weight): Font, chinese: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -scale(size, dpi),
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            0,
+            0,
+            CLEARTYPE_QUALITY.into(),
+            0,
+            if chinese {
+                w!("Microsoft YaHei UI")
+            } else {
+                w!("Segoe UI")
+            },
+        )
+    }
+}
+
+pub(super) fn topic_font(dpi: i32) -> HFONT {
+    create_font(dpi, BODY, zh())
+}
+
 struct Canvas {
     dc: HDC,
     dpi: i32,
@@ -117,13 +157,8 @@ impl Canvas {
         }
     }
 
-    fn rect(&self, [x, y, width, height]: [i32; 4]) -> RECT {
-        RECT {
-            left: scale(x, self.dpi),
-            top: scale(y, self.dpi),
-            right: scale(x + width, self.dpi),
-            bottom: scale(y + height, self.dpi),
-        }
+    fn rect(&self, bounds: [i32; 4]) -> RECT {
+        scaled_rect(bounds, self.dpi)
     }
 
     fn fill(&self, rect: RECT, color: u32) {
@@ -133,33 +168,32 @@ impl Canvas {
         }
     }
 
+    fn frame(&self, rect: RECT, fill: u32, border: u32) {
+        let corner = scale(9, self.dpi);
+        unsafe {
+            SelectObject(self.dc, GetStockObject(DC_PEN));
+            SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            SetDCPenColor(self.dc, border);
+            SetDCBrushColor(self.dc, fill);
+            RoundRect(
+                self.dc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                corner,
+                corner,
+            );
+        }
+    }
+
     fn text(&self, rect: RECT, value: &str, font: Font, color: u32) {
         self.draw_text(rect, value, font, color, DT_CENTER);
     }
 
-    fn draw_text(&self, mut rect: RECT, value: &str, (size, weight): Font, color: u32, flags: u32) {
-        let face = if value.is_ascii() || !zh() {
-            w!("Segoe UI")
-        } else {
-            w!("Microsoft YaHei UI")
-        };
+    fn draw_text(&self, mut rect: RECT, value: &str, font: Font, color: u32, flags: u32) {
+        let font = create_font(self.dpi, font, !value.is_ascii() && zh());
         unsafe {
-            let font = CreateFontW(
-                -scale(size, self.dpi),
-                0,
-                0,
-                0,
-                weight as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.into(),
-                0,
-                0,
-                CLEARTYPE_QUALITY.into(),
-                0,
-                face,
-            );
             let previous = SelectObject(self.dc, font);
             SetTextColor(self.dc, color);
             DrawTextW(
@@ -178,7 +212,7 @@ impl Canvas {
         self.text(self.rect([0, y, WIDTH, height]), text, font, color);
     }
 
-    fn focus(&self, model: &Model) {
+    fn focus(&self, model: &Model, editing: bool) {
         let clock = &model.clock;
         let c = self.colors;
         let seconds = clock.remaining_ms(ticks()).div_ceil(1000);
@@ -200,7 +234,23 @@ impl Canvas {
             let progress = (256 * (total - seconds) / total) as i32;
             self.fill(self.rect([64, 219, 256, 3]), c.line);
             self.fill(self.rect([64, 219, progress, 3]), c.accent);
-        } else if clock.complete() {
+            if let Some(topic) = clock.topic() {
+                self.draw_text(
+                    self.rect([24, 306, 336, 38]),
+                    topic,
+                    LABEL,
+                    c.text,
+                    DT_CENTER | DT_END_ELLIPSIS,
+                );
+            }
+            return;
+        }
+        self.frame(
+            self.rect(TOPIC_FRAME),
+            c.surface,
+            if editing { c.accent } else { c.line },
+        );
+        if clock.complete() {
             self.center(
                 205,
                 28,
@@ -268,7 +318,7 @@ impl Canvas {
         let c = self.colors;
         let entries = report.entries.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE);
         for (index, session) in entries.enumerate() {
-            let y = 196 + index as i32 * 34;
+            let y = day_row_y(index as i32);
             let (a, b) = (session.start, session.end);
             let range = format!(
                 "{:02}:{:02} – {:02}:{:02}",
@@ -277,10 +327,14 @@ impl Canvas {
                 b.hour(),
                 b.minute()
             );
-            let duration = format!("{} {}", session.minutes, tr("min", "分钟"));
+            let time = format!("{range}  ·  {} {}", session.minutes, tr("min", "分钟"));
             self.fill(self.rect([24, y, 336, 1]), c.line);
-            self.text(self.rect([24, y, 114, 34]), &range, BODY, c.text);
-            self.text(self.rect([282, y, 78, 34]), &duration, BODY, c.muted);
+            let (top, font, color) = if session.topic.is_some() {
+                (y + 21, CAPTION, c.muted)
+            } else {
+                (y + 11, BODY, c.text)
+            };
+            self.draw_text(self.rect([28, top, 226, 22]), &time, font, color, DT_LEFT);
         }
         let pages = report.entries.len().div_ceil(PAGE_SIZE);
         if pages > 1 {
@@ -392,10 +446,12 @@ pub(super) fn paint(window: &Window) {
         let model = window.model.borrow();
         if let Some(details) = &model.details {
             canvas.activity(details);
-        } else if model.history {
+        } else if model.view == View::Usage {
+            canvas.usage(&model);
+        } else if model.view == View::History {
             canvas.history(&model);
         } else {
-            canvas.focus(&model);
+            canvas.focus(&model, GetFocus() == GetDlgItem(window.hwnd, TOPIC));
         }
         BitBlt(dc, 0, 0, rect.right, rect.bottom, buffer, 0, 0, SRCCOPY);
         SelectObject(buffer, previous);
@@ -416,9 +472,10 @@ pub(super) fn button(window: &Window, item: &DRAWITEMSTRUCT) {
     let selected = model.selected(id);
     let disabled = item.itemState & ODS_DISABLED != 0;
     let pressed = item.itemState & ODS_SELECTED != 0;
-    let primary = id == ACTION && !model.clock.running();
-    let tab = matches!(id, FOCUS | HISTORY);
+    let primary = id == ENABLE_USAGE || (id == ACTION && !model.clock.running());
+    let tab = matches!(id, FOCUS | HISTORY | USAGE);
     let arrow = matches!(id, PREVIOUS | NEXT | NEWER | OLDER);
+    let day_topic = (DAY_TOPIC..DAY_TOPIC_END).contains(&id);
     canvas.fill(rect, c.bg);
     if tab && selected {
         let inset = scale(12, canvas.dpi);
@@ -432,8 +489,11 @@ pub(super) fn button(window: &Window, item: &DRAWITEMSTRUCT) {
             c.accent,
         );
     } else if !tab
+        && !day_topic
         && (!arrow || pressed)
-        && (!matches!(id, SOUND | APPS | BACK | SESSION..SESSION_END) || pressed || selected)
+        && (!matches!(id, SOUND | APPS | OPTIONS | BACK | SESSION..SESSION_END)
+            || pressed
+            || selected)
     {
         let (fill, border) = if primary && !pressed {
             (c.accent, c.accent)
@@ -446,14 +506,7 @@ pub(super) fn button(window: &Window, item: &DRAWITEMSTRUCT) {
         } else {
             (c.surface, c.line)
         };
-        let corner = scale(9, canvas.dpi);
-        unsafe {
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SetDCPenColor(dc, border);
-            SetDCBrushColor(dc, fill);
-            RoundRect(dc, 0, 0, rect.right, rect.bottom, corner, corner);
-        }
+        canvas.frame(rect, fill, border);
     }
     let color = if primary && !pressed {
         c.on_accent
@@ -471,6 +524,16 @@ pub(super) fn button(window: &Window, item: &DRAWITEMSTRUCT) {
             "›"
         };
         canvas.text(rect, symbol, (24, FW_NORMAL), color);
+    } else if day_topic {
+        let mut label = rect;
+        label.left += scale(4, canvas.dpi);
+        canvas.draw_text(
+            label,
+            model.day_topic(id).unwrap_or_default(),
+            LABEL,
+            c.accent,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
     } else if id == SOUND_CHOICE {
         let mut label = rect;
         label.left += scale(12, canvas.dpi);

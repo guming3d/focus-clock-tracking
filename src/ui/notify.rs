@@ -1,10 +1,9 @@
-use super::{tr, wide, zh};
+use super::{APP_NAME, Apartment, tr, wide, zh};
 use std::cell::RefCell;
 use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
     UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
-    Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
     core::{HRESULT, HSTRING, Result},
 };
 use windows_sys::{
@@ -22,12 +21,13 @@ pub const FAILED: u32 = WM_APP + 2;
 
 pub struct Sender {
     active: RefCell<Option<ToastNotification>>,
+    _apartment: Apartment,
 }
 
 impl Sender {
     pub fn register() -> Result<Self> {
         let key = wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
-        let name = wide(tr("Focus Clock", "专注时钟"));
+        let name = wide(APP_NAME);
         unsafe {
             // Register only the sender identity, never the user's notification preferences.
             let status = RegSetKeyValueW(
@@ -43,10 +43,10 @@ impl Sender {
                 wide(APP_ID).as_ptr(),
             ))
             .ok()?;
-            RoInitialize(RO_INIT_SINGLETHREADED)?;
         }
         Ok(Self {
             active: RefCell::new(None),
+            _apartment: Apartment::ui()?,
         })
     }
 
@@ -96,13 +96,6 @@ impl Sender {
         notifier.Show(&toast)?;
         self.active.replace(Some(toast));
         Ok(NotificationSetting::Enabled)
-    }
-}
-
-impl Drop for Sender {
-    fn drop(&mut self) {
-        self.active.get_mut().take();
-        unsafe { RoUninitialize() };
     }
 }
 
@@ -186,7 +179,7 @@ mod tests {
 
     #[test]
     fn completion_alarm_preserves_text_chimes_once_and_can_be_dismissed() -> Result<()> {
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _apartment = Apartment::ui()?;
         {
             let toast = make_toast("专注已完成", "Focus & rest <10 min>", Some(REMINDER))?;
             let xml = toast.Content()?;
@@ -223,7 +216,6 @@ mod tests {
                 );
             }
         }
-        unsafe { RoUninitialize() };
         Ok(())
     }
 
@@ -241,7 +233,7 @@ mod tests {
         let mut msg = MSG::default();
         unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
         let setting = sender.send(
-            tr("Focus Clock test alarm", "专注时钟测试提醒"),
+            &format!("{APP_NAME} – {}", tr("Test alarm", "测试提醒")),
             tr(
                 "You should hear one chime. No session was logged.",
                 "应响一声提示音。本次测试不会计入专注记录。",

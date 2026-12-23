@@ -50,14 +50,17 @@ impl Rules {
 }
 
 // Replace a complete file only after the new data has been written successfully.
-fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_bytes(path, &serde_json::to_vec(value)?)
+}
+
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec(value)?;
     let mut file = fs::File::create_new(&temp)?;
-    let written = file.write_all(&bytes);
+    let written = file.write_all(bytes);
     drop(file);
     let result = written.and_then(|_| fs::rename(&temp, path));
     if result.is_err() {

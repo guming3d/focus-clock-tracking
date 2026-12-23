@@ -6,7 +6,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo $toolchain build --release --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Get-Item .\target\release\focus-clock.exe | Select-Object FullName, Length
+    Get-Item .\target\release\focus-clock-tracking.exe | Select-Object FullName, Length
 } finally {
     Pop-Location
 }

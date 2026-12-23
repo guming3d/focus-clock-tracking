@@ -68,20 +68,36 @@ pub fn name(app: &str) -> String {
 const ENABLE: usize = 1;
 const GROUP: usize = 2;
 const FIRST: usize = 3;
+const BACKGROUND: usize = 4;
 const THRESHOLD: usize = 10;
 const APP: usize = 100;
 
-struct Menu(HMENU);
+pub(super) struct Menu(pub(super) HMENU);
 
 impl Menu {
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let menu = unsafe { CreatePopupMenu() };
         (!menu.is_null()).then_some(Self(menu))
     }
 
-    fn item(&self, id: usize, label: &str, checked: bool) {
+    pub(super) fn item(&self, id: usize, label: &str, checked: bool) {
         let flags = if checked { MF_CHECKED } else { MF_STRING };
         unsafe { AppendMenuW(self.0, flags, id, wide(&label.replace('&', "&&")).as_ptr()) };
+    }
+
+    pub(super) fn separator(&self) {
+        unsafe { AppendMenuW(self.0, MF_SEPARATOR, 0, null()) };
+    }
+
+    pub(super) fn background(&self, id: usize, checked: bool) {
+        self.item(
+            id,
+            tr(
+                "Run in background (close to tray)",
+                "后台运行（关闭时最小化到系统托盘）",
+            ),
+            checked,
+        );
     }
 
     fn submenu(&self, label: &str, child: Self) {
@@ -98,13 +114,19 @@ impl Drop for Menu {
     }
 }
 
+enum Choice {
+    Rules(Rules),
+    Background,
+}
+
 fn pick(
     hwnd: HWND,
     mut rules: Rules,
     running: bool,
     review: bool,
+    background: bool,
     apps: Vec<String>,
-) -> Option<Rules> {
+) -> Option<Choice> {
     let menu = Menu::new()?;
     let focus = Menu::new()?;
     let durations = Menu::new()?;
@@ -124,7 +146,7 @@ fn pick(
         rules.focus_apps.is_empty(),
     );
     if !apps.is_empty() {
-        unsafe { AppendMenuW(focus.0, MF_SEPARATOR, 0, null()) };
+        focus.separator();
     }
     for (i, app) in apps.iter().enumerate() {
         focus.item(APP + i, &name(app), rules.focus_apps.contains(app));
@@ -148,6 +170,10 @@ fn pick(
         tr("Group consecutive interruptions", "合并连续中断"),
         rules.group_interruptions,
     );
+    if !review {
+        menu.separator();
+        menu.background(BACKGROUND, background);
+    }
     let choice = unsafe {
         let mut rect = RECT::default();
         GetWindowRect(GetDlgItem(hwnd, APPS), &mut rect);
@@ -163,6 +189,7 @@ fn pick(
     match choice {
         ENABLE if !running && !review => rules.enabled = !rules.enabled,
         FIRST => rules.focus_apps.clear(),
+        BACKGROUND if !review => return Some(Choice::Background),
         GROUP => rules.group_interruptions = !rules.group_interruptions,
         THRESHOLD..APP => rules.threshold_seconds = *THRESHOLDS.get(choice - THRESHOLD)?,
         APP.. => {
@@ -173,12 +200,12 @@ fn pick(
         }
         _ => return None,
     }
-    Some(rules)
+    Some(Choice::Rules(rules))
 }
 
 impl Window {
     pub(super) fn app_settings(&self) {
-        let (rules, running, recorded) = {
+        let (rules, running, recorded, background) = {
             let model = self.model.borrow();
             if !model.visible(APPS) {
                 return;
@@ -195,19 +222,26 @@ impl Window {
                 .details
                 .as_ref()
                 .map_or(&model.rules, |d| &d.record.rules);
-            (rules.clone(), model.clock.running(), recorded)
+            (
+                rules.clone(),
+                model.clock.running(),
+                recorded,
+                model.settings.background,
+            )
         };
         let review = recorded.is_some();
         let mut apps = recorded.unwrap_or_else(monitor::candidates);
         apps.extend(rules.focus_apps.iter().cloned());
         // Do not hold the model borrow across the menu's nested message loop.
-        if let Some(rules) = pick(
+        let choice = pick(
             self.hwnd,
             rules,
             running,
             review,
+            background,
             apps.into_iter().collect(),
-        ) {
+        );
+        if let Some(Choice::Rules(rules)) = choice {
             let mut model = self.model.borrow_mut();
             let path = model.path.clone();
             let result = if let Some(details) = &mut model.details {
@@ -222,6 +256,8 @@ impl Window {
             }
             drop(model);
             self.refresh();
+        } else if matches!(choice, Some(Choice::Background)) {
+            self.set_background(!background);
         }
     }
 }

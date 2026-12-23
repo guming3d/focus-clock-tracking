@@ -27,7 +27,7 @@ impl Canvas {
         }
     }
 
-    fn column(&self, x: i32, y: i32, width: i32, text: &str, color: u32, align: u32) {
+    pub(super) fn column(&self, x: i32, y: i32, width: i32, text: &str, color: u32, align: u32) {
         self.draw_text(
             self.rect([x, y, width, 22]),
             text,

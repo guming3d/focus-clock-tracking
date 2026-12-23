@@ -1,6 +1,9 @@
 use super::*;
-use crate::activity::{Recorder, Visit};
-use std::collections::BTreeSet;
+use crate::{
+    activity::{Recorder, Visit},
+    usage::{Change, Log},
+};
+use std::{collections::BTreeSet, io};
 use windows_sys::Win32::{
     System::{RemoteDesktop::*, Threading::*},
     UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
@@ -16,9 +19,15 @@ struct Tracking {
     hook: HWINEVENTHOOK,
     hwnd: HWND,
     registered: bool,
+    paused: u8,
+    focus: Option<Focus>,
+    usage: Option<Log>,
+    last_event: u64,
+}
+
+struct Focus {
     start: u32,
     duration: u32,
-    paused: u8,
     recorder: Recorder,
 }
 
@@ -33,7 +42,10 @@ impl Drop for Tracking {
     }
 }
 
-pub fn start(hwnd: HWND, now: u64, duration: u32) -> bool {
+fn ensure_hook(hwnd: HWND) -> bool {
+    if ACTIVE.with_borrow(Option::is_some) {
+        return true;
+    }
     let hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -53,20 +65,86 @@ pub fn start(hwnd: HWND, now: u64, duration: u32) -> bool {
         hook,
         hwnd,
         registered,
-        start: now as u32,
-        duration,
         paused: 0,
-        recorder: Recorder::default(),
+        focus: None,
+        usage: None,
+        last_event: 0,
     }));
+    true
+}
+
+fn release_if_unused() {
+    if ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .is_some_and(|a| a.focus.is_none() && a.usage.is_none())
+    }) {
+        ACTIVE.take();
+    }
+}
+
+pub fn start(hwnd: HWND, now: u64, duration: u32) -> bool {
+    if !ensure_hook(hwnd) {
+        return false;
+    }
+    let hook = ACTIVE.with_borrow_mut(|active| {
+        let tracking = active.as_mut().unwrap();
+        tracking.focus = Some(Focus {
+            start: now as u32,
+            duration,
+            recorder: Recorder::default(),
+        });
+        tracking.hook
+    });
     if unsafe { IsWindowVisible(hwnd) } != 0 {
-        observe(hook, unsafe { GetForegroundWindow() }, now as u32);
+        observe_current(hook, now as u32);
     }
     true
 }
 
 pub fn stop() -> Option<Vec<Visit>> {
-    let mut tracking = ACTIVE.take()?;
-    Some(std::mem::take(&mut tracking.recorder).finish(tracking.duration))
+    let focus = ACTIVE.with_borrow_mut(|active| active.as_mut()?.focus.take())?;
+    release_if_unused();
+    Some(focus.recorder.finish(focus.duration))
+}
+
+pub fn start_usage(hwnd: HWND, log: Log) -> bool {
+    if !ensure_hook(hwnd) {
+        return false;
+    }
+    let hook = ACTIVE.with_borrow_mut(|active| {
+        let tracking = active.as_mut()?;
+        if !tracking.registered {
+            return None;
+        }
+        tracking.usage = Some(log);
+        Some(tracking.hook)
+    });
+    let Some(hook) = hook else {
+        release_if_unused();
+        return false;
+    };
+    observe_current(hook, ticks() as u32);
+    true
+}
+
+pub fn flush_usage(stop: bool) -> io::Result<()> {
+    let now = local_now();
+    let result = ACTIVE.with_borrow_mut(|active| {
+        let Some(tracking) = active else {
+            return Ok(());
+        };
+        let Some(log) = &mut tracking.usage else {
+            return Ok(());
+        };
+        let result = log.flush(now);
+        if stop || result.is_err() {
+            tracking.usage = None;
+        }
+        result
+    });
+    release_if_unused();
+    result
 }
 
 unsafe extern "system" fn foreground(
@@ -85,26 +163,49 @@ fn observe(hook: HWINEVENTHOOK, hwnd: HWND, time: u32) {
     record(hook, time, || app_name(hwnd));
 }
 
+fn observe_current(hook: HWINEVENTHOOK, time: u32) {
+    // Hidden-window tests supply their own events, never the user's active window.
+    let hwnd = if cfg!(test) {
+        null_mut()
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
+    observe(hook, hwnd, time);
+}
+
 fn record(hook: HWINEVENTHOOK, time: u32, resolve: impl FnOnce() -> Option<String>) {
-    let elapsed = ACTIVE.with_borrow(|active| {
-        let tracking = active.as_ref()?;
-        // WinEvent timestamps use the low 32 bits of the system tick counter.
-        let elapsed = time.wrapping_sub(tracking.start);
-        (tracking.hook == hook && tracking.paused == 0 && elapsed < tracking.duration)
-            .then_some(elapsed)
-    });
-    if let Some(ms) = elapsed {
-        // Resolve the HWND outside the borrow: Win32 calls can dispatch nested events.
-        let name = resolve();
-        ACTIVE.with_borrow_mut(|active| {
-            if let Some(tracking) = active
-                && tracking.hook == hook
-                && tracking.paused == 0
-            {
-                tracking.recorder.change(ms, name);
-            }
-        });
+    if !ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .is_some_and(|t| t.hook == hook && t.paused == 0)
+    }) {
+        return;
     }
+    // Resolve the HWND outside the borrow: Win32 calls can dispatch nested events.
+    let name = resolve();
+    let now = ticks();
+    // WinEvent timestamps use the low 32 bits of the system tick counter.
+    let age = (now as u32).wrapping_sub(time);
+    let event = now.saturating_sub(u64::from(age));
+    ACTIVE.with_borrow_mut(|active| {
+        let Some(tracking) = active else { return };
+        if tracking.hook != hook || tracking.paused != 0 {
+            return;
+        }
+        if let Some(focus) = &mut tracking.focus {
+            let elapsed = time.wrapping_sub(focus.start);
+            if elapsed < focus.duration {
+                focus.recorder.change(elapsed, name.clone());
+            }
+        }
+        if let Some(log) = &mut tracking.usage
+            && event >= tracking.last_event
+        {
+            tracking.last_event = event;
+            let at = local_now() - time::Duration::milliseconds(age.into());
+            log.change(at, Change::Foreground(name));
+        }
+    });
 }
 
 pub const LOCKED: u8 = 1;
@@ -112,26 +213,31 @@ pub const ASLEEP: u8 = 2;
 pub const DISCONNECTED: u8 = 4;
 
 pub fn pause(reason: u8, paused: bool) {
-    let now = ticks() as u32;
+    let now = ticks();
     let resume = ACTIVE.with_borrow_mut(|active| {
         let tracking = active.as_mut()?;
-        let elapsed = now.wrapping_sub(tracking.start);
-        if elapsed >= tracking.duration {
-            return None;
-        }
         if paused {
             tracking.paused |= reason;
-            tracking.recorder.change(elapsed, None);
+            if let Some(focus) = &mut tracking.focus {
+                let elapsed = (now as u32).wrapping_sub(focus.start);
+                if elapsed < focus.duration {
+                    focus.recorder.change(elapsed, None);
+                }
+            }
+            if let Some(log) = &mut tracking.usage {
+                log.change(local_now(), Change::Pause);
+            }
         } else if tracking.paused & reason != 0 {
             tracking.paused &= !reason;
             if tracking.paused == 0 {
+                tracking.last_event = now;
                 return Some(tracking.hook);
             }
         }
         None
     });
     if let Some(hook) = resume {
-        observe(hook, unsafe { GetForegroundWindow() }, now);
+        observe_current(hook, now as u32);
     }
 }
 
@@ -186,7 +292,8 @@ fn process_name(pid: u32) -> Option<String> {
             | "startmenuexperiencehost"
             | "searchhost"
             | "textinputhost"
-            | "focus-clock" => None,
+            | "focus-clock"
+            | APP_NAME => None,
             _ => Some(app.to_owned()),
         }
     }
@@ -212,10 +319,19 @@ pub fn candidates() -> BTreeSet<String> {
 }
 
 #[cfg(test)]
+pub fn simulate_usage(app: &str) {
+    let hook = ACTIVE.with_borrow(|active| active.as_ref().unwrap().hook);
+    record(hook, ticks() as u32, || Some(app.into()));
+}
+
+#[cfg(test)]
 pub fn simulate(elapsed: u32, app: &str) {
     let (hook, time) = ACTIVE.with_borrow(|active| {
         let tracking = active.as_ref().unwrap();
-        (tracking.hook, tracking.start.wrapping_add(elapsed))
+        (
+            tracking.hook,
+            tracking.focus.as_ref().unwrap().start.wrapping_add(elapsed),
+        )
     });
     record(hook, time, || Some(app.into()));
 }

@@ -1,6 +1,7 @@
+use csv::StringRecord;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io,
     path::Path,
 };
 use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc3339};
@@ -12,6 +13,7 @@ pub struct Session {
     pub start: OffsetDateTime,
     pub end: OffsetDateTime,
     pub minutes: u8,
+    pub topic: Option<String>,
 }
 
 impl Session {
@@ -20,21 +22,25 @@ impl Session {
             fs::create_dir_all(parent)?;
         }
         let timestamp = |t: OffsetDateTime| t.format(&Rfc3339).map_err(io::Error::other);
-        let row = format!(
-            "{},{},{}\n",
-            timestamp(self.start)?,
-            timestamp(self.end)?,
-            self.minutes
-        );
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(row.as_bytes())
+        let mut row = StringRecord::new();
+        row.push_field(&timestamp(self.start)?);
+        row.push_field(&timestamp(self.end)?);
+        row.push_field(&self.minutes.to_string());
+        if let Some(topic) = &self.topic {
+            row.push_field(topic);
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut writer = csv::Writer::from_writer(file);
+        writer.write_record(&row)?;
+        writer.flush()
     }
 
-    fn parse(row: &str) -> Option<Self> {
-        let mut fields = row.split(',');
+    fn parse(row: &StringRecord) -> Option<Self> {
+        let mut fields = row.iter();
         let start = OffsetDateTime::parse(fields.next()?, &Rfc3339).ok()?;
         let end = OffsetDateTime::parse(fields.next()?, &Rfc3339).ok()?;
         let minutes = fields.next()?.parse().ok()?;
+        let topic = fields.next().map(str::trim).filter(|s| !s.is_empty());
         (fields.next().is_none()
             && PRESETS.contains(&minutes)
             && end - start == Duration::minutes(minutes.into()))
@@ -42,6 +48,7 @@ impl Session {
             start,
             end,
             minutes,
+            topic: topic.map(str::to_owned),
         })
     }
 }
@@ -97,10 +104,14 @@ impl Report {
         };
         let start = period.start(date);
         let mut report = Self::default();
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        while reader.read_line(&mut line)? != 0 {
-            if let Some(session) = Session::parse(line.trim_end()) {
+        // Older and untitled sessions have three fields; named sessions have four.
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(file);
+        let mut row = StringRecord::new();
+        while reader.read_record(&mut row)? {
+            if let Some(session) = Session::parse(&row) {
                 let day = (session.end.date() - start).whole_days();
                 if (0..i64::from(period.length(start))).contains(&day) {
                     report.counts[day as usize] += 1;
@@ -112,7 +123,6 @@ impl Report {
             } else {
                 report.skipped = true;
             }
-            line.clear();
         }
         report
             .entries
@@ -128,6 +138,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn parse(s: &str) -> OffsetDateTime {
         OffsetDateTime::parse(s, &Rfc3339).unwrap()
@@ -164,6 +175,7 @@ mod tests {
                 start: end - Duration::minutes(minutes.into()),
                 end,
                 minutes,
+                topic: None,
             }
             .append(&path)
             .unwrap();
@@ -177,5 +189,31 @@ mod tests {
         assert_eq!((day.entries.len(), day.minutes), (1, 10));
         assert_eq!(&week.counts[..7], &[1, 1, 0, 0, 0, 0, 0]);
         assert_eq!((month.total(), month.minutes), (3, 55));
+    }
+
+    #[test]
+    fn topics_round_trip_alongside_legacy_and_untitled_sessions() {
+        let path = std::env::temp_dir().join(format!("focus-topics-{}.csv", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        writeln!(file, "2026-06-01T08:00:00Z,2026-06-01T08:10:00Z,10").unwrap();
+        drop(file);
+        let mut session = Session {
+            start: parse("2026-06-01T09:00:00Z"),
+            end: parse("2026-06-01T09:25:00Z"),
+            minutes: 25,
+            topic: Some("设计评审, \"Focus\" & notes".into()),
+        };
+        session.append(&path).unwrap();
+        session.start += Duration::HOUR;
+        session.end += Duration::HOUR;
+        let topic = session.topic.take();
+        session.append(&path).unwrap();
+        let report = Report::load(&path, Period::Day, session.end.date()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(!report.skipped);
+        assert_eq!((report.total(), report.minutes), (3, 60));
+        assert_eq!(report.entries[0].topic, None);
+        assert_eq!(report.entries[1].topic, topic);
+        assert_eq!(report.entries[2].topic, None);
     }
 }

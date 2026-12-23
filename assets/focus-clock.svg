@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 48 48" role="img" aria-labelledby="title">
-  <title id="title">Focus Clock — Leaf</title>
+  <title id="title">focus-clock-tracking — Leaf</title>
   <defs>
     <clipPath id="leaf">
       <path d="M7.6 39.9C-1 29.7 4.1 13 18.3 8.2C25.3 5.7 34.2 7.1 41.1 2.6C42.5 1.6 44.1 2.4 44.3 4.2C46.4 21.7 43.2 35.8 31.9 41.8C24.5 45.7 13.4 46.2 7.6 39.9Z"/>
